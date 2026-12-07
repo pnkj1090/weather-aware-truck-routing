@@ -35,7 +35,10 @@ if [[ "${MODE_FLAG}" == "--code-only" ]]; then
     exit 1
   fi
 
-  confirm_deployment_action "Update Lambda code only on '${FUNCTION_NAME}' (preserves existing Lambda secrets and env vars)?"
+  confirm_deployment_action \
+    "Update Lambda function code only on '${FUNCTION_NAME}' (stack '${STACK_NAME}')" \
+    "Resource: AWS::Lambda::Function (${FUNCTION_NAME})
+Operation: update-function-code from lambda-deployment.zip (preserves env vars & secrets)"
 
   echo "==> Uploading new ZIP code to Lambda '${FUNCTION_NAME}'..."
   aws lambda update-function-code \
@@ -66,7 +69,20 @@ if aws cloudformation describe-stacks --region "${EXPECTED_REGION}" --stack-name
   echo "./infra/scripts/configure-lambda-env.sh '${STACK_NAME}' immediately after deploy."
 fi
 
-confirm_deployment_action "Package and deploy CloudFormation stack '${STACK_NAME}' to ${EXPECTED_REGION} using artifact bucket '${ARTIFACT_BUCKET}'?"
+confirm_deployment_action \
+  "Package and deploy CloudFormation stack '${STACK_NAME}'" \
+  "Stack: ${STACK_NAME}
+Artifact Bucket: s3://${ARTIFACT_BUCKET}
+Resources:
+- BackendLogGroup (AWS::Logs::LogGroup, 7-day retention)
+- BackendExecutionRole (AWS::IAM::Role, least-privilege CloudWatch Logs)
+- BackendFunction (AWS::Lambda::Function, python3.13 arm64 512MB 90s)
+- BackendFunctionUrl (AWS::Lambda::Url, AuthType NONE)
+- BackendFunctionUrlPermission & BackendFunctionInvokePermission
+- FrontendBucket (private AES256 S3 bucket)
+- FrontendOriginAccessControl (CloudFront OAC SigV4)
+- FrontendDistribution (CloudFront HTTPS SPA distribution)
+- FrontendBucketPolicy (OAC read-only s3:GetObject)"
 
 echo "==> Packaging CloudFormation template..."
 aws cloudformation package \

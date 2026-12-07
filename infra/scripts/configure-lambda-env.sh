@@ -44,7 +44,10 @@ if [[ -z "${INPUT_DJANGO_SECRET}" || -z "${INPUT_ORS_KEY}" ]]; then
   exit 1
 fi
 
-confirm_deployment_action "Update Lambda environment configuration on '${FUNCTION_NAME}'?"
+confirm_deployment_action \
+  "Update Lambda environment configuration on '${FUNCTION_NAME}' (stack '${STACK_NAME}')" \
+  "Resource: AWS::Lambda::Function (${FUNCTION_NAME})
+Env Updates: DJANGO_DEBUG=false, DJANGO_SECRET_KEY=[hidden], ORS_API_KEY=[hidden], DJANGO_ALLOWED_HOSTS=${LAMBDA_HOST}, CORS_ALLOWED_ORIGINS=${CLOUDFRONT_ORIGIN}"
 
 TEMP_JSON=""
 cleanup_temp() {

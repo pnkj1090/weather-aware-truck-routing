@@ -32,7 +32,17 @@ echo "==> Resolved Backend URL: ${BACKEND_URL}"
 echo "==> Resolved Frontend Bucket: ${FRONTEND_BUCKET}"
 echo "==> Resolved CloudFront URL: ${CLOUDFRONT_URL}"
 
-confirm_deployment_action "Build frontend with VITE_API_BASE_URL=${BACKEND_URL} and sync to s3://${FRONTEND_BUCKET}?"
+INVALIDATE_DESC="No (index.html uses CachingDisabled)"
+if [[ "${INVALIDATE_FLAG}" == "--invalidate" ]]; then
+  INVALIDATE_DESC="Yes (invalidate /index.html)"
+fi
+
+confirm_deployment_action \
+  "Build and upload React frontend for stack '${STACK_NAME}'" \
+  "Build API URL: VITE_API_BASE_URL=${BACKEND_URL}
+S3 Target: s3://${FRONTEND_BUCKET} (assets immutable; index.html no-cache)
+CloudFront: ${DISTRIBUTION_ID} (${CLOUDFRONT_URL})
+Invalidation: ${INVALIDATE_DESC}"
 
 echo "==> Running frontend typecheck and production build..."
 (

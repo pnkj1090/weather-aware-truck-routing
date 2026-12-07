@@ -76,7 +76,7 @@ Verified reproducible build output (clamped ZIP timestamps & sorted entries): `2
 
 ## 6. CloudFormation Deployment Workflow
 
-> **Important Security Requirement:** Deployment scripts in `infra/scripts/common.sh` explicitly inspect `aws sts get-caller-identity` and **refuse to execute using AWS root credentials**. Create and configure a scoped IAM deployment user/role in AWS IAM before running any deployment script.
+> **Important Security Requirement:** Deployment scripts in `infra/scripts/common.sh` reject AWS `root` credentials by default. Prefer a scoped IAM user/role; only if explicitly authorizing a one-time root deployment for an interview demo, prefix each command with `ALLOW_ROOT_DEPLOYMENT=1` (never save it in shell profiles or project files). Every script requires typing the exact confirmation phrase `DEPLOY WEATHER ROUTING TO AP-SOUTH-1`.
 
 1. **Create the private S3 artifact bucket** (separate from the frontend bucket, with a 30-day artifact expiration lifecycle policy):
    ```bash

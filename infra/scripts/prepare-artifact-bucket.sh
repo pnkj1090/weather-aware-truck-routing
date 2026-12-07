@@ -15,7 +15,10 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "${SCRIPT_DIR}/common.sh"
 
 require_aws_context
-confirm_deployment_action "Create/configure private S3 artifact bucket '${ARTIFACT_BUCKET}' in ${EXPECTED_REGION}?"
+confirm_deployment_action \
+  "Create/configure private S3 deployment artifact bucket '${ARTIFACT_BUCKET}'" \
+  "Bucket: s3://${ARTIFACT_BUCKET} (${EXPECTED_REGION})
+Settings: BlockPublicAccess=all, Encryption=AES256, Lifecycle=30-day expiry"
 
 if aws s3api head-bucket --bucket "${ARTIFACT_BUCKET}" --region "${EXPECTED_REGION}" 2>/dev/null; then
   BUCKET_REGION="$(aws s3api get-bucket-location --bucket "${ARTIFACT_BUCKET}" --query "LocationConstraint" --output text)"
