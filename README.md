@@ -226,4 +226,16 @@ See [docs/api.md](docs/api.md) for complete request schemas, response fields, an
 - **Secret & production configuration hardening:** `ORS_API_KEY` and `DJANGO_SECRET_KEY` are read solely in `backend/config/settings.py` and never serialized into API responses, React components, `VITE_*` variables, or `frontend/dist` bundles. When `DJANGO_DEBUG=False`, Django fails fast (`ImproperlyConfigured`) if `DJANGO_SECRET_KEY` is missing, insecure, or a placeholder, or if `DJANGO_ALLOWED_HOSTS` contains `*`.
 - **Safe logging:** `ors_client.py` and `open_meteo_client.py` log structured request IDs, statuses, and timing without logging `Authorization` headers or secret values.
 - **Input validation & error hygiene:** DRF serializers reject malformed coordinates, identical origin/destination pairs, naive departure timestamps, invalid checkpoint intervals (`10`/`25`/`50`), and negative/boolean cargo weights without leaking stack traces in JSON errors.
-- **VCS hygiene:** `.gitignore` ignores `.env`, `.env.*`, `.venv/`, `node_modules/`, `dist/`, and `*.sqlite3` while preserving `.env.example`.
+- **VCS hygiene:** `.gitignore` ignores `.env`, `.env.*`, `.venv/`, `node_modules/`, `dist/`, `infra/.build/`, `*.zip`, and `*.sqlite3` while preserving `.env.example`.
+
+---
+
+## 20. AWS Serverless Deployment (`ap-south-1`)
+
+A low-cost AWS serverless deployment configuration is prepared under `infra/`:
+
+- **Backend:** Django ASGI adapted via `Mangum` (`config.asgi.handler`) on **AWS Lambda** (`python3.13`, `arm64`, `512 MB`, `90s` timeout, SQLite health check at `/tmp/db.sqlite3`) exposed over a public **Lambda Function URL** (`AuthType: NONE`) with 7-day CloudWatch log retention.
+- **Frontend:** Private **Amazon S3** bucket (`infra/template.yaml`) fronted by **Amazon CloudFront** HTTPS delivery via Origin Access Control (OAC), configured at build time via `VITE_API_BASE_URL=<Lambda Function URL>`.
+- **Packaging & Scripts:** `infra/scripts/build-lambda.sh` cross-installs Linux ARM64 wheels on macOS without Docker or SAM CLI, while `prepare-artifact-bucket.sh`, `deploy-backend.sh`, `configure-lambda-env.sh`, and `deploy-frontend.sh` enforce non-root IAM usage, interactive confirmation, zero-secret CloudFormation templates, and region checks (`ap-south-1`).
+
+See [AWS Serverless Deployment Guide](docs/aws-deployment.md) for architecture details, post-deploy `DJANGO_ALLOWED_HOSTS` / `CORS_ALLOWED_ORIGINS` / secret setup, cost assumptions, and cleanup commands.

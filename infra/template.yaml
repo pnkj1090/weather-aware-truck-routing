@@ -1,0 +1,250 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Weather-Aware Truck Routing serverless stack: Django ASGI on ARM64 AWS Lambda
+  with Function URL, CloudWatch 7-day LogGroup, private S3 frontend bucket, and
+  CloudFront HTTPS distribution via Origin Access Control (ap-south-1).
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: weather-aware-truck-routing
+    AllowedPattern: "^[a-z0-9-]+$"
+    Description: Lowercase hyphenated identifier prefix for resource names.
+
+  EnvironmentName:
+    Type: String
+    Default: prod
+    AllowedValues:
+      - prod
+      - staging
+      - dev
+    Description: Deployment environment suffix.
+
+  DjangoAllowedHosts:
+    Type: String
+    Default: localhost,127.0.0.1
+    AllowedPattern: "^[^*]+$"
+    ConstraintDescription: Wildcard '*' is disallowed in DJANGO_ALLOWED_HOSTS.
+    Description: Comma-separated allowed Host headers (update post-deploy with Lambda Function URL hostname).
+
+  CorsAllowedOrigins:
+    Type: String
+    Default: http://localhost:5173,http://127.0.0.1:5173
+    AllowedPattern: "^[^*]+$"
+    ConstraintDescription: Wildcard '*' is disallowed in CORS_ALLOWED_ORIGINS.
+    Description: Comma-separated allowed CORS origins (update post-deploy with CloudFront HTTPS origin).
+
+  LambdaMemoryMB:
+    Type: Number
+    Default: 512
+    MinValue: 256
+    MaxValue: 1024
+    Description: Memory allocation in MB for the Django Lambda function.
+
+  LambdaTimeoutSeconds:
+    Type: Number
+    Default: 90
+    MinValue: 30
+    MaxValue: 180
+    Description: Timeout in seconds covering upstream ORS and Open-Meteo requests.
+
+Resources:
+  BackendLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${ProjectName}-backend-${EnvironmentName}"
+      RetentionInDays: 7
+
+  BackendExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-lambda-role-${EnvironmentName}"
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: CloudWatchLogsLeastPrivilege
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Effect: Allow
+                Action:
+                  - logs:CreateLogStream
+                  - logs:PutLogEvents
+                Resource: !GetAtt BackendLogGroup.Arn
+
+  BackendFunction:
+    Type: AWS::Lambda::Function
+    DependsOn: BackendLogGroup
+    Properties:
+      FunctionName: !Sub "${ProjectName}-backend-${EnvironmentName}"
+      Description: Weather-Aware Truck Routing Django REST API (ASGI + Mangum)
+      Runtime: python3.13
+      Architectures:
+        - arm64
+      Handler: config.asgi.handler
+      MemorySize: !Ref LambdaMemoryMB
+      Timeout: !Ref LambdaTimeoutSeconds
+      EphemeralStorage:
+        Size: 512
+      Role: !GetAtt BackendExecutionRole.Arn
+      Code: .build/lambda-deployment.zip
+      Environment:
+        Variables:
+          DJANGO_DEBUG: "false"
+          DJANGO_ALLOWED_HOSTS: !Ref DjangoAllowedHosts
+          CORS_ALLOWED_ORIGINS: !Ref CorsAllowedOrigins
+          DATABASE_NAME: /tmp/db.sqlite3
+          ORS_BASE_URL: https://api.heigit.org
+          ORS_REQUEST_TIMEOUT_SECONDS: "15"
+          OPEN_METEO_BASE_URL: https://api.open-meteo.com/v1
+          OPEN_METEO_TIMEOUT_SECONDS: "15"
+          OPEN_METEO_BATCH_SIZE: "20"
+          WEATHER_CACHE_TTL_SECONDS: "600"
+
+  BackendFunctionUrl:
+    Type: AWS::Lambda::Url
+    Properties:
+      TargetFunctionArn: !GetAtt BackendFunction.Arn
+      AuthType: NONE
+      # CORS is intentionally handled exclusively by Django django-cors-headers
+      # so browsers never receive duplicate Access-Control-Allow-* headers.
+
+  BackendFunctionUrlPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BackendFunction
+      Action: lambda:InvokeFunctionUrl
+      Principal: "*"
+      FunctionUrlAuthType: NONE
+
+  BackendFunctionInvokePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref BackendFunction
+      Action: lambda:InvokeFunction
+      Principal: "*"
+      InvokedViaFunctionUrl: true
+
+  FrontendBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "${ProjectName}-frontend-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  FrontendOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub "${ProjectName}-${EnvironmentName}-oac"
+        Description: Origin Access Control for private S3 frontend bucket
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  FrontendDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Enabled: true
+        Comment: !Sub "${ProjectName} (${EnvironmentName}) static React SPA"
+        HttpVersion: http2and3
+        PriceClass: PriceClass_All
+        DefaultRootObject: index.html
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true
+        Origins:
+          - Id: FrontendS3Origin
+            DomainName: !GetAtt FrontendBucket.RegionalDomainName
+            S3OriginConfig:
+              OriginAccessIdentity: ""
+            OriginAccessControlId: !GetAtt FrontendOriginAccessControl.Id
+        DefaultCacheBehavior:
+          TargetOriginId: FrontendS3Origin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods:
+            - GET
+            - HEAD
+            - OPTIONS
+          CachedMethods:
+            - GET
+            - HEAD
+          Compress: true
+          # Managed CachingDisabled ensures index.html always revalidates cleanly.
+          CachePolicyId: 4135ea2d-6df8-44a3-9df3-4b5a84be39ad
+        CacheBehaviors:
+          - PathPattern: assets/*
+            TargetOriginId: FrontendS3Origin
+            ViewerProtocolPolicy: redirect-to-https
+            AllowedMethods:
+              - GET
+              - HEAD
+              - OPTIONS
+            CachedMethods:
+              - GET
+              - HEAD
+            Compress: true
+            # Managed CachingOptimized caches hashed Vite assets long-term.
+            CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponsePagePath: /index.html
+            ResponseCode: 200
+            ErrorCachingMinTTL: 0
+          - ErrorCode: 404
+            ResponsePagePath: /index.html
+            ResponseCode: 200
+            ErrorCachingMinTTL: 0
+
+  FrontendBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref FrontendBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontOACReadOnly
+            Effect: Allow
+            Principal:
+              Service: cloudfront.amazonaws.com
+            Action: s3:GetObject
+            Resource: !Sub "${FrontendBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${FrontendDistribution}"
+
+Outputs:
+  BackendFunctionName:
+    Description: Name of the deployed Django Lambda function
+    Value: !Ref BackendFunction
+
+  BackendFunctionUrl:
+    Description: Public HTTPS Lambda Function URL endpoint
+    Value: !GetAtt BackendFunctionUrl.FunctionUrl
+
+  FrontendBucketName:
+    Description: Private S3 bucket hosting the React production bundle
+    Value: !Ref FrontendBucket
+
+  CloudFrontDistributionId:
+    Description: CloudFront distribution ID for frontend delivery
+    Value: !Ref FrontendDistribution
+
+  CloudFrontUrl:
+    Description: Public HTTPS URL for the React frontend
+    Value: !Sub "https://${FrontendDistribution.DomainName}"

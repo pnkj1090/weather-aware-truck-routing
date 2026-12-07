@@ -49,3 +49,8 @@ pnpm-debug.log*
 .idea/
 *.swp
 *.swo
+
+# AWS deployment build artifacts
+infra/.build/
+infra/.aws-sam/
+*.zip
