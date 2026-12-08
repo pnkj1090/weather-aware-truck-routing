@@ -23,6 +23,76 @@ ZIP_FILE="${INFRA_DIR}/.build/lambda-deployment.zip"
 # shellcheck source=common.sh
 source "${SCRIPT_DIR}/common.sh"
 
+AWS_CONNECT_TIMEOUT_SECONDS=30
+AWS_READ_TIMEOUT_SECONDS=120
+TEMP_AWS_CONFIG=""
+
+cleanup_temp_aws_config() {
+  if [[ -n "${TEMP_AWS_CONFIG}" && -f "${TEMP_AWS_CONFIG}" ]]; then
+    rm -f "${TEMP_AWS_CONFIG}"
+  fi
+}
+trap cleanup_temp_aws_config EXIT INT TERM
+
+setup_scoped_aws_upload_config() {
+  local base_cfg target_section
+  base_cfg="${AWS_CONFIG_FILE:-${HOME}/.aws/config}"
+  if [[ -n "${AWS_PROFILE:-}" && "${AWS_PROFILE}" != "default" ]]; then
+    target_section="profile ${AWS_PROFILE}"
+  else
+    target_section="default"
+  fi
+
+  umask 077
+  TEMP_AWS_CONFIG="$(mktemp)"
+  chmod 600 "${TEMP_AWS_CONFIG}"
+
+  BASE_CFG="${base_cfg}" TARGET_SECTION="${target_section}" EXPECTED_REGION="${EXPECTED_REGION}" python3 - <<'PY' > "${TEMP_AWS_CONFIG}"
+import configparser
+import os
+
+base_cfg = os.path.expanduser(os.environ["BASE_CFG"])
+target_section = os.environ["TARGET_SECTION"]
+expected_region = os.environ["EXPECTED_REGION"]
+
+cp = configparser.ConfigParser(interpolation=None)
+if os.path.isfile(base_cfg):
+    cp.read(base_cfg, encoding="utf-8")
+
+if not cp.has_section(target_section):
+    cp.add_section(target_section)
+
+if not cp.has_option(target_section, "region"):
+    cp.set(target_section, "region", expected_region)
+cp.set(target_section, "retry_mode", "standard")
+cp.set(target_section, "max_attempts", "8")
+
+# Preserve any existing sub-keys inside an s3 block while enforcing multipart_threshold=64MB.
+existing_s3 = cp.get(target_section, "s3", fallback="")
+s3_lines = []
+saw_threshold = False
+for raw_line in existing_s3.splitlines():
+    stripped = raw_line.strip()
+    if not stripped:
+        continue
+    if stripped.startswith("multipart_threshold"):
+        s3_lines.append("    multipart_threshold = 64MB")
+        saw_threshold = True
+    else:
+        s3_lines.append(f"    {stripped}")
+if not saw_threshold:
+    s3_lines.append("    multipart_threshold = 64MB")
+cp.set(target_section, "s3", "\n" + "\n".join(s3_lines))
+
+cp.write(os.sys.stdout)
+PY
+
+  export AWS_CONFIG_FILE="${TEMP_AWS_CONFIG}"
+  export AWS_RETRY_MODE="standard"
+  export AWS_MAX_ATTEMPTS="8"
+  echo "==> Scoped AWS CLI upload settings active (multipart_threshold=64MB, retry_mode=standard, max_attempts=8, connect=${AWS_CONNECT_TIMEOUT_SECONDS}s, read=${AWS_READ_TIMEOUT_SECONDS}s)."
+}
+
 require_aws_context
 
 echo "==> Building Lambda ARM64 deployment ZIP..."
@@ -40,15 +110,21 @@ if [[ "${MODE_FLAG}" == "--code-only" ]]; then
     "Resource: AWS::Lambda::Function (${FUNCTION_NAME})
 Operation: update-function-code from lambda-deployment.zip (preserves env vars & secrets)"
 
+  setup_scoped_aws_upload_config
+
   echo "==> Uploading new ZIP code to Lambda '${FUNCTION_NAME}'..."
   aws lambda update-function-code \
     --region "${EXPECTED_REGION}" \
+    --cli-connect-timeout "${AWS_CONNECT_TIMEOUT_SECONDS}" \
+    --cli-read-timeout "${AWS_READ_TIMEOUT_SECONDS}" \
     --function-name "${FUNCTION_NAME}" \
     --zip-file "fileb://${ZIP_FILE}" >/dev/null
 
   echo "==> Waiting for Lambda function update to complete..."
   aws lambda wait function-updated-v2 \
     --region "${EXPECTED_REGION}" \
+    --cli-connect-timeout "${AWS_CONNECT_TIMEOUT_SECONDS}" \
+    --cli-read-timeout "${AWS_READ_TIMEOUT_SECONDS}" \
     --function-name "${FUNCTION_NAME}"
 
   echo "==> Lambda code update complete (environment configuration preserved)."
@@ -84,9 +160,13 @@ Resources:
 - FrontendDistribution (CloudFront HTTPS SPA distribution)
 - FrontendBucketPolicy (OAC read-only s3:GetObject)"
 
+setup_scoped_aws_upload_config
+
 echo "==> Packaging CloudFormation template..."
 aws cloudformation package \
   --region "${EXPECTED_REGION}" \
+  --cli-connect-timeout "${AWS_CONNECT_TIMEOUT_SECONDS}" \
+  --cli-read-timeout "${AWS_READ_TIMEOUT_SECONDS}" \
   --template-file "${TEMPLATE_FILE}" \
   --s3-bucket "${ARTIFACT_BUCKET}" \
   --output-template-file "${PACKAGED_TEMPLATE}"
@@ -94,6 +174,8 @@ aws cloudformation package \
 echo "==> Deploying CloudFormation stack '${STACK_NAME}'..."
 aws cloudformation deploy \
   --region "${EXPECTED_REGION}" \
+  --cli-connect-timeout "${AWS_CONNECT_TIMEOUT_SECONDS}" \
+  --cli-read-timeout "${AWS_READ_TIMEOUT_SECONDS}" \
   --stack-name "${STACK_NAME}" \
   --template-file "${PACKAGED_TEMPLATE}" \
   --capabilities CAPABILITY_NAMED_IAM \
