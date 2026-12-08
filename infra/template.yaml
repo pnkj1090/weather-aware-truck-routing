@@ -150,7 +150,7 @@ Resources:
   FrontendBucket:
     Type: AWS::S3::Bucket
     Properties:
-      BucketName: !Sub "${ProjectName}-frontend-${EnvironmentName}-${AWS::AccountId}-${AWS::Region}"
+      # Omit BucketName so CloudFormation generates a unique <= 63-char physical name.
       PublicAccessBlockConfiguration:
         BlockPublicAcls: true
         BlockPublicPolicy: true

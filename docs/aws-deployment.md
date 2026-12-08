@@ -87,8 +87,12 @@ Verified reproducible build output (clamped ZIP timestamps & sorted entries): `2
    ALLOW_ROOT_DEPLOYMENT=1 ./infra/scripts/deploy-backend.sh <globally-unique-artifact-bucket-name> weather-aware-truck-routing-prod
    ```
    - Instead of `aws cloudformation package` (whose internal S3 uploader uses concurrent `UploadPart` calls), `deploy-backend.sh` uploads `infra/.build/lambda-deployment.zip` with a single `aws s3api put-object` request (`--server-side-encryption AES256`, `--checksum-sha256`), using immutable keys `deployment-artifacts/lambda/<git-sha>/<artifact-sha256>.zip` and scoped retry/timeout settings (`retry_mode=standard`, `AWS_MAX_ATTEMPTS=8`, connect timeout `30s`, read timeout `120s`).
-   - Immediately verifies the object via `aws s3api head-object --checksum-mode ENABLED` (`ContentLength`, `AES256`, `ChecksumSHA256`), then runs `aws cloudformation deploy` passing `ArtifactBucketName` and `ArtifactObjectKey`.
-   - **Failure recovery:** If upload or CloudFormation deployment fails, no resources are automatically deleted; re-running with the same immutable key safely overwrites or reuses the verified artifact. If an initial stack creation lands in `ROLLBACK_COMPLETE`, inspect the CloudFormation error event and delete the rolled-back stack (`aws cloudformation delete-stack`) before retrying.
+   - Immediately verifies the object via `aws s3api head-object --checksum-mode ENABLED` (`ContentLength`, `AES256`, `ChecksumSHA256`), then runs `aws cloudformation deploy` passing `ArtifactBucketName` and `ArtifactObjectKey`. If the exact immutable key (`<git-sha>/<sha256>.zip`) is already present and verified in S3 (or explicitly passed via `--artifact-key <s3-key>` / `ARTIFACT_OBJECT_KEY`), `deploy-backend.sh` verifies it with `HeadObject` and skips `PutObject` cleanly.
+   - **Failure recovery:** If upload or CloudFormation deployment fails, no resources are automatically deleted; re-running with the same immutable key reuses the verified artifact. If an initial stack creation lands in `ROLLBACK_COMPLETE`, `deploy-backend.sh` stops before uploading and prints the required delete command (never delete the artifact bucket):
+     ```bash
+     aws cloudformation delete-stack --region ap-south-1 --stack-name weather-aware-truck-routing-prod
+     aws cloudformation wait stack-delete-complete --region ap-south-1 --stack-name weather-aware-truck-routing-prod
+     ```
    For subsequent backend code-only updates (preserving secrets already set by `configure-lambda-env.sh`), pass `--code-only`:
    ```bash
    ALLOW_ROOT_DEPLOYMENT=1 ./infra/scripts/deploy-backend.sh <globally-unique-artifact-bucket-name> weather-aware-truck-routing-prod --code-only
@@ -105,7 +109,7 @@ Verified reproducible build output (clamped ZIP timestamps & sorted entries): `2
 
 ## 7. S3 and CloudFront Setup
 
-- **S3 Frontend Bucket (`FrontendBucket`):** Private bucket (`BlockPublicAcls`, `BlockPublicPolicy`, `IgnorePublicAcls`, `RestrictPublicBuckets` all `true`), AES256 encryption, `BucketOwnerEnforced`, no website hosting, no versioning, and a bucket policy allowing `s3:GetObject` solely from `cloudfront.amazonaws.com` scoped to `AWS:SourceArn`.
+- **S3 Frontend Bucket (`FrontendBucket`):** Private bucket with CloudFormation-generated physical name (`BucketName` omitted so generated names stay within S3's 63-character limit and export via `FrontendBucketName`), `BlockPublicAcls`, `BlockPublicPolicy`, `IgnorePublicAcls`, `RestrictPublicBuckets` all `true`, AES256 encryption, `BucketOwnerEnforced`, no website hosting, no versioning, and a bucket policy allowing `s3:GetObject` solely from `cloudfront.amazonaws.com` scoped to `AWS:SourceArn`.
 - **CloudFront Distribution (`FrontendDistribution`):**
   - HTTPS forced (`ViewerProtocolPolicy: redirect-to-https`) using the default `*.cloudfront.net` certificate (no Route 53 or custom ACM costs).
   - Origin Access Control (`SigV4`) pointing to `FrontendBucket.RegionalDomainName` with `OriginAccessIdentity: ""`.

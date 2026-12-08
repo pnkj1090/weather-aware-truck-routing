@@ -5,14 +5,54 @@
 
 set -euo pipefail
 
-if [[ $# -lt 1 ]]; then
-  echo "Usage: $0 <artifact-bucket-name> [stack-name] [--code-only]" >&2
+usage() {
+  echo "Usage: $0 <artifact-bucket-name> [stack-name] [--code-only] [--artifact-key <s3-key>]" >&2
   exit 1
+}
+
+if [[ $# -lt 1 ]]; then
+  usage
 fi
 
 ARTIFACT_BUCKET="$1"
-STACK_NAME="${2:-weather-aware-truck-routing-prod}"
-MODE_FLAG="${3:-}"
+shift
+
+STACK_NAME="weather-aware-truck-routing-prod"
+MODE_FLAG=""
+EXPLICIT_ARTIFACT_KEY="${ARTIFACT_OBJECT_KEY:-}"
+STACK_NAME_SET=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --code-only)
+      MODE_FLAG="--code-only"
+      shift
+      ;;
+    --artifact-key)
+      [[ $# -ge 2 ]] || usage
+      EXPLICIT_ARTIFACT_KEY="$2"
+      shift 2
+      ;;
+    --artifact-key=*)
+      EXPLICIT_ARTIFACT_KEY="${1#*=}"
+      shift
+      ;;
+    -*)
+      echo "ERROR: Unknown option '$1'." >&2
+      usage
+      ;;
+    *)
+      if [[ "${STACK_NAME_SET}" -eq 0 ]]; then
+        STACK_NAME="$1"
+        STACK_NAME_SET=1
+        shift
+      else
+        echo "ERROR: Unexpected argument '$1'." >&2
+        usage
+      fi
+      ;;
+  esac
+done
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
@@ -102,12 +142,86 @@ ZIP_SHA256="$(shasum -a 256 "${ZIP_FILE}" | awk '{print $1}')"
 ZIP_SIZE_BYTES="$(wc -c < "${ZIP_FILE}" | tr -d ' ')"
 ZIP_SHA256_B64="$(ZIP_SHA256="${ZIP_SHA256}" python3 -c 'import base64, os; print(base64.b64encode(bytes.fromhex(os.environ["ZIP_SHA256"])).decode("ascii"))')"
 GIT_SHA="$(git -C "${ROOT_DIR}" rev-parse --short=12 HEAD 2>/dev/null || echo 'nogit')"
-ARTIFACT_KEY="deployment-artifacts/lambda/${GIT_SHA}/${ZIP_SHA256}.zip"
+REUSE_EXISTING_ARTIFACT=0
+if [[ -n "${EXPLICIT_ARTIFACT_KEY}" ]]; then
+  ARTIFACT_KEY="${EXPLICIT_ARTIFACT_KEY}"
+  REUSE_EXISTING_ARTIFACT=1
+  ARTIFACT_SOURCE_NOTE="Reusing explicit existing S3 artifact (PutObject disabled)"
+  echo "==> Using explicit existing S3 artifact key: ${ARTIFACT_KEY}"
+else
+  ARTIFACT_KEY="deployment-artifacts/lambda/${GIT_SHA}/${ZIP_SHA256}.zip"
+  ARTIFACT_SOURCE_NOTE="Upload via S3 PutObject if not already verified in S3"
+  echo "==> Prepared immutable S3 artifact key: ${ARTIFACT_KEY}"
+fi
+echo "==> Local artifact size: ${ZIP_SIZE_BYTES} bytes | SHA-256: ${ZIP_SHA256}"
 
-echo "==> Prepared immutable S3 artifact key: ${ARTIFACT_KEY}"
-echo "==> Artifact size: ${ZIP_SIZE_BYTES} bytes | SHA-256: ${ZIP_SHA256}"
+verify_s3_artifact_metadata() {
+  local head_json="$1"
+  local require_checksum="${2:-0}"
+  HEAD_JSON="${head_json}" EXPECTED_SIZE="${ZIP_SIZE_BYTES}" EXPECTED_B64="${ZIP_SHA256_B64}" REQUIRE_CHECKSUM="${require_checksum}" python3 - <<'PY'
+import json
+import os
+
+meta = json.loads(os.environ["HEAD_JSON"])
+expected_size = int(os.environ["EXPECTED_SIZE"])
+expected_b64 = os.environ["EXPECTED_B64"]
+require_checksum = os.environ["REQUIRE_CHECKSUM"] == "1"
+
+actual_size = int(meta.get("ContentLength", -1))
+actual_sse = meta.get("ServerSideEncryption")
+actual_sha = meta.get("ChecksumSHA256")
+
+if actual_size != expected_size:
+    raise SystemExit(f"ERROR: Uploaded ContentLength ({actual_size}) != local size ({expected_size}).")
+if actual_sse != "AES256":
+    raise SystemExit(f"ERROR: Uploaded ServerSideEncryption ({actual_sse}) != AES256.")
+if require_checksum and not actual_sha:
+    raise SystemExit("ERROR: Existing S3 object is missing ChecksumSHA256 metadata.")
+if actual_sha and actual_sha != expected_b64:
+    raise SystemExit("ERROR: Uploaded ChecksumSHA256 does not match local ZIP.")
+
+print(f"==> Verified S3 artifact (ContentLength={actual_size}, SSE={actual_sse}, ChecksumSHA256_Match={actual_sha == expected_b64}).")
+PY
+}
+
+verify_existing_s3_artifact() {
+  echo "==> Verifying existing S3 artifact via HeadObject (no upload)..."
+  local existing_head_json
+  if ! existing_head_json="$(aws s3api head-object \
+    --region "${EXPECTED_REGION}" \
+    --cli-connect-timeout "${AWS_CONNECT_TIMEOUT_SECONDS}" \
+    --cli-read-timeout "${AWS_READ_TIMEOUT_SECONDS}" \
+    --bucket "${ARTIFACT_BUCKET}" \
+    --key "${ARTIFACT_KEY}" \
+    --checksum-mode ENABLED \
+    --output json)"; then
+    echo "ERROR: Existing artifact s3://${ARTIFACT_BUCKET}/${ARTIFACT_KEY} could not be read via HeadObject." >&2
+    exit 1
+  fi
+  verify_s3_artifact_metadata "${existing_head_json}" "1"
+}
 
 upload_and_verify_artifact() {
+  if [[ "${REUSE_EXISTING_ARTIFACT}" -eq 1 ]]; then
+    verify_existing_s3_artifact
+    return 0
+  fi
+
+  local existing_head_json
+  if existing_head_json="$(aws s3api head-object \
+    --region "${EXPECTED_REGION}" \
+    --cli-connect-timeout "${AWS_CONNECT_TIMEOUT_SECONDS}" \
+    --cli-read-timeout "${AWS_READ_TIMEOUT_SECONDS}" \
+    --bucket "${ARTIFACT_BUCKET}" \
+    --key "${ARTIFACT_KEY}" \
+    --checksum-mode ENABLED \
+    --output json 2>/dev/null)"; then
+    if verify_s3_artifact_metadata "${existing_head_json}" "1"; then
+      echo "==> Artifact already present and verified in s3://${ARTIFACT_BUCKET}/${ARTIFACT_KEY}; skipping redundant PutObject upload."
+      return 0
+    fi
+  fi
+
   echo "==> Uploading Lambda ZIP via single-request S3 PutObject (AES256, SHA-256 verified)..."
   aws s3api put-object \
     --region "${EXPECTED_REGION}" \
@@ -130,27 +244,7 @@ upload_and_verify_artifact() {
     --checksum-mode ENABLED \
     --output json)"
 
-  HEAD_JSON="${head_json}" EXPECTED_SIZE="${ZIP_SIZE_BYTES}" EXPECTED_B64="${ZIP_SHA256_B64}" python3 - <<'PY'
-import json
-import os
-
-meta = json.loads(os.environ["HEAD_JSON"])
-expected_size = int(os.environ["EXPECTED_SIZE"])
-expected_b64 = os.environ["EXPECTED_B64"]
-
-actual_size = int(meta.get("ContentLength", -1))
-actual_sse = meta.get("ServerSideEncryption")
-actual_sha = meta.get("ChecksumSHA256")
-
-if actual_size != expected_size:
-    raise SystemExit(f"ERROR: Uploaded ContentLength ({actual_size}) != local size ({expected_size}).")
-if actual_sse != "AES256":
-    raise SystemExit(f"ERROR: Uploaded ServerSideEncryption ({actual_sse}) != AES256.")
-if actual_sha and actual_sha != expected_b64:
-    raise SystemExit("ERROR: Uploaded ChecksumSHA256 does not match local ZIP.")
-
-print(f"==> Verified S3 artifact (ContentLength={actual_size}, SSE={actual_sse}, ChecksumSHA256_Match={actual_sha == expected_b64}).")
-PY
+  verify_s3_artifact_metadata "${head_json}" "0"
 }
 
 if [[ "${MODE_FLAG}" == "--code-only" ]]; then
@@ -194,20 +288,36 @@ aws cloudformation validate-template \
   --region "${EXPECTED_REGION}" \
   --template-body "file://${TEMPLATE_FILE}" >/dev/null
 
-if aws cloudformation describe-stacks --region "${EXPECTED_REGION}" --stack-name "${STACK_NAME}" >/dev/null 2>&1; then
+if EXISTING_STACK_STATUS="$(aws cloudformation describe-stacks \
+  --region "${EXPECTED_REGION}" \
+  --stack-name "${STACK_NAME}" \
+  --query "Stacks[0].StackStatus" \
+  --output text 2>/dev/null)"; then
+  if [[ "${EXISTING_STACK_STATUS}" == "ROLLBACK_COMPLETE" ]]; then
+    echo "ERROR: Stack '${STACK_NAME}' is in ROLLBACK_COMPLETE state and cannot be updated." >&2
+    echo "Delete the rolled-back stack first (keep your artifact bucket), then retry:" >&2
+    echo "  aws cloudformation delete-stack --region ${EXPECTED_REGION} --stack-name ${STACK_NAME}" >&2
+    echo "  aws cloudformation wait stack-delete-complete --region ${EXPECTED_REGION} --stack-name ${STACK_NAME}" >&2
+    exit 1
+  fi
   echo ""
-  echo "WARNING: Stack '${STACK_NAME}' already exists."
+  echo "WARNING: Stack '${STACK_NAME}' already exists (status=${EXISTING_STACK_STATUS})."
   echo "Running 'aws cloudformation deploy' resets Lambda Environment.Variables to template defaults"
   echo "and clears out-of-band secrets (DJANGO_SECRET_KEY, ORS_API_KEY) and host/CORS settings."
   echo "For backend code-only updates, abort and rerun with --code-only; otherwise rerun"
   echo "./infra/scripts/configure-lambda-env.sh '${STACK_NAME}' immediately after deploy."
 fi
 
+if [[ "${REUSE_EXISTING_ARTIFACT}" -eq 1 ]]; then
+  verify_existing_s3_artifact
+fi
+
 confirm_deployment_action \
-  "Upload Lambda ZIP and deploy CloudFormation stack '${STACK_NAME}'" \
+  "Deploy CloudFormation stack '${STACK_NAME}'" \
   "Stack: ${STACK_NAME}
 Artifact Bucket: s3://${ARTIFACT_BUCKET}
 Artifact Key: ${ARTIFACT_KEY}
+Artifact Mode: ${ARTIFACT_SOURCE_NOTE}
 Artifact Size / SHA-256: ${ZIP_SIZE_BYTES} bytes / ${ZIP_SHA256}
 Resources:
 - BackendLogGroup (AWS::Logs::LogGroup, 7-day retention)
