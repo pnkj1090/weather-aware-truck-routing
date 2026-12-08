@@ -48,6 +48,21 @@ Parameters:
     MaxValue: 180
     Description: Timeout in seconds covering upstream ORS and Open-Meteo requests.
 
+  ArtifactBucketName:
+    Type: String
+    MinLength: 3
+    MaxLength: 63
+    AllowedPattern: "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+    ConstraintDescription: Must be a valid lowercase S3 bucket name.
+    Description: Private S3 bucket holding the uploaded Lambda deployment ZIP.
+
+  ArtifactObjectKey:
+    Type: String
+    MinLength: 1
+    AllowedPattern: "^[A-Za-z0-9!_.*'()-]+(/[A-Za-z0-9!_.*'()-]+)*$"
+    ConstraintDescription: Must be a valid non-empty S3 object key.
+    Description: Immutable S3 object key (deployment-artifacts/lambda/<git-sha>/<sha256>.zip).
+
 Resources:
   BackendLogGroup:
     Type: AWS::Logs::LogGroup
@@ -92,7 +107,9 @@ Resources:
       EphemeralStorage:
         Size: 512
       Role: !GetAtt BackendExecutionRole.Arn
-      Code: .build/lambda-deployment.zip
+      Code:
+        S3Bucket: !Ref ArtifactBucketName
+        S3Key: !Ref ArtifactObjectKey
       Environment:
         Variables:
           DJANGO_DEBUG: "false"

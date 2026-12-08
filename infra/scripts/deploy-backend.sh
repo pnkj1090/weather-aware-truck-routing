@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Package the Lambda ARM64 ZIP, validate and package infra/template.yaml, and
-# deploy the CloudFormation stack (backend Lambda, Function URL, private S3, CloudFront).
+# Build the Lambda ARM64 ZIP, validate infra/template.yaml, upload the artifact via
+# direct single-request S3 PutObject, verify via HeadObject, and deploy CloudFormation
+# (backend Lambda, Function URL, private S3, CloudFront).
 
 set -euo pipefail
 
@@ -17,7 +18,6 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 INFRA_DIR="${ROOT_DIR}/infra"
 TEMPLATE_FILE="${INFRA_DIR}/template.yaml"
-PACKAGED_TEMPLATE="${INFRA_DIR}/.build/packaged-template.yaml"
 ZIP_FILE="${INFRA_DIR}/.build/lambda-deployment.zip"
 
 # shellcheck source=common.sh
@@ -98,6 +98,61 @@ require_aws_context
 echo "==> Building Lambda ARM64 deployment ZIP..."
 "${SCRIPT_DIR}/build-lambda.sh"
 
+ZIP_SHA256="$(shasum -a 256 "${ZIP_FILE}" | awk '{print $1}')"
+ZIP_SIZE_BYTES="$(wc -c < "${ZIP_FILE}" | tr -d ' ')"
+ZIP_SHA256_B64="$(ZIP_SHA256="${ZIP_SHA256}" python3 -c 'import base64, os; print(base64.b64encode(bytes.fromhex(os.environ["ZIP_SHA256"])).decode("ascii"))')"
+GIT_SHA="$(git -C "${ROOT_DIR}" rev-parse --short=12 HEAD 2>/dev/null || echo 'nogit')"
+ARTIFACT_KEY="deployment-artifacts/lambda/${GIT_SHA}/${ZIP_SHA256}.zip"
+
+echo "==> Prepared immutable S3 artifact key: ${ARTIFACT_KEY}"
+echo "==> Artifact size: ${ZIP_SIZE_BYTES} bytes | SHA-256: ${ZIP_SHA256}"
+
+upload_and_verify_artifact() {
+  echo "==> Uploading Lambda ZIP via single-request S3 PutObject (AES256, SHA-256 verified)..."
+  aws s3api put-object \
+    --region "${EXPECTED_REGION}" \
+    --cli-connect-timeout "${AWS_CONNECT_TIMEOUT_SECONDS}" \
+    --cli-read-timeout "${AWS_READ_TIMEOUT_SECONDS}" \
+    --bucket "${ARTIFACT_BUCKET}" \
+    --key "${ARTIFACT_KEY}" \
+    --body "${ZIP_FILE}" \
+    --server-side-encryption AES256 \
+    --checksum-sha256 "${ZIP_SHA256_B64}" >/dev/null
+
+  echo "==> Verifying uploaded S3 artifact via HeadObject..."
+  local head_json
+  head_json="$(aws s3api head-object \
+    --region "${EXPECTED_REGION}" \
+    --cli-connect-timeout "${AWS_CONNECT_TIMEOUT_SECONDS}" \
+    --cli-read-timeout "${AWS_READ_TIMEOUT_SECONDS}" \
+    --bucket "${ARTIFACT_BUCKET}" \
+    --key "${ARTIFACT_KEY}" \
+    --checksum-mode ENABLED \
+    --output json)"
+
+  HEAD_JSON="${head_json}" EXPECTED_SIZE="${ZIP_SIZE_BYTES}" EXPECTED_B64="${ZIP_SHA256_B64}" python3 - <<'PY'
+import json
+import os
+
+meta = json.loads(os.environ["HEAD_JSON"])
+expected_size = int(os.environ["EXPECTED_SIZE"])
+expected_b64 = os.environ["EXPECTED_B64"]
+
+actual_size = int(meta.get("ContentLength", -1))
+actual_sse = meta.get("ServerSideEncryption")
+actual_sha = meta.get("ChecksumSHA256")
+
+if actual_size != expected_size:
+    raise SystemExit(f"ERROR: Uploaded ContentLength ({actual_size}) != local size ({expected_size}).")
+if actual_sse != "AES256":
+    raise SystemExit(f"ERROR: Uploaded ServerSideEncryption ({actual_sse}) != AES256.")
+if actual_sha and actual_sha != expected_b64:
+    raise SystemExit("ERROR: Uploaded ChecksumSHA256 does not match local ZIP.")
+
+print(f"==> Verified S3 artifact (ContentLength={actual_size}, SSE={actual_sse}, ChecksumSHA256_Match={actual_sha == expected_b64}).")
+PY
+}
+
 if [[ "${MODE_FLAG}" == "--code-only" ]]; then
   FUNCTION_NAME="$(get_stack_output "${STACK_NAME}" "BackendFunctionName")"
   if [[ -z "${FUNCTION_NAME}" || "${FUNCTION_NAME}" == "None" ]]; then
@@ -108,17 +163,20 @@ if [[ "${MODE_FLAG}" == "--code-only" ]]; then
   confirm_deployment_action \
     "Update Lambda function code only on '${FUNCTION_NAME}' (stack '${STACK_NAME}')" \
     "Resource: AWS::Lambda::Function (${FUNCTION_NAME})
-Operation: update-function-code from lambda-deployment.zip (preserves env vars & secrets)"
+Artifact: s3://${ARTIFACT_BUCKET}/${ARTIFACT_KEY} (${ZIP_SIZE_BYTES} bytes, SHA-256: ${ZIP_SHA256})
+Operation: S3 PutObject + update-function-code (preserves env vars & secrets)"
 
   setup_scoped_aws_upload_config
+  upload_and_verify_artifact
 
-  echo "==> Uploading new ZIP code to Lambda '${FUNCTION_NAME}'..."
+  echo "==> Updating Lambda '${FUNCTION_NAME}' from s3://${ARTIFACT_BUCKET}/${ARTIFACT_KEY}..."
   aws lambda update-function-code \
     --region "${EXPECTED_REGION}" \
     --cli-connect-timeout "${AWS_CONNECT_TIMEOUT_SECONDS}" \
     --cli-read-timeout "${AWS_READ_TIMEOUT_SECONDS}" \
     --function-name "${FUNCTION_NAME}" \
-    --zip-file "fileb://${ZIP_FILE}" >/dev/null
+    --s3-bucket "${ARTIFACT_BUCKET}" \
+    --s3-key "${ARTIFACT_KEY}" >/dev/null
 
   echo "==> Waiting for Lambda function update to complete..."
   aws lambda wait function-updated-v2 \
@@ -146,9 +204,11 @@ if aws cloudformation describe-stacks --region "${EXPECTED_REGION}" --stack-name
 fi
 
 confirm_deployment_action \
-  "Package and deploy CloudFormation stack '${STACK_NAME}'" \
+  "Upload Lambda ZIP and deploy CloudFormation stack '${STACK_NAME}'" \
   "Stack: ${STACK_NAME}
 Artifact Bucket: s3://${ARTIFACT_BUCKET}
+Artifact Key: ${ARTIFACT_KEY}
+Artifact Size / SHA-256: ${ZIP_SIZE_BYTES} bytes / ${ZIP_SHA256}
 Resources:
 - BackendLogGroup (AWS::Logs::LogGroup, 7-day retention)
 - BackendExecutionRole (AWS::IAM::Role, least-privilege CloudWatch Logs)
@@ -161,15 +221,7 @@ Resources:
 - FrontendBucketPolicy (OAC read-only s3:GetObject)"
 
 setup_scoped_aws_upload_config
-
-echo "==> Packaging CloudFormation template..."
-aws cloudformation package \
-  --region "${EXPECTED_REGION}" \
-  --cli-connect-timeout "${AWS_CONNECT_TIMEOUT_SECONDS}" \
-  --cli-read-timeout "${AWS_READ_TIMEOUT_SECONDS}" \
-  --template-file "${TEMPLATE_FILE}" \
-  --s3-bucket "${ARTIFACT_BUCKET}" \
-  --output-template-file "${PACKAGED_TEMPLATE}"
+upload_and_verify_artifact
 
 echo "==> Deploying CloudFormation stack '${STACK_NAME}'..."
 aws cloudformation deploy \
@@ -177,7 +229,10 @@ aws cloudformation deploy \
   --cli-connect-timeout "${AWS_CONNECT_TIMEOUT_SECONDS}" \
   --cli-read-timeout "${AWS_READ_TIMEOUT_SECONDS}" \
   --stack-name "${STACK_NAME}" \
-  --template-file "${PACKAGED_TEMPLATE}" \
+  --template-file "${TEMPLATE_FILE}" \
+  --parameter-overrides \
+    "ArtifactBucketName=${ARTIFACT_BUCKET}" \
+    "ArtifactObjectKey=${ARTIFACT_KEY}" \
   --capabilities CAPABILITY_NAMED_IAM \
   --no-fail-on-empty-changeset
 

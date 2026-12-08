@@ -82,13 +82,16 @@ Verified reproducible build output (clamped ZIP timestamps & sorted entries): `2
    ```bash
    ./infra/scripts/prepare-artifact-bucket.sh <globally-unique-artifact-bucket-name>
    ```
-2. **Build, package, validate, and deploy the CloudFormation stack** (`ap-south-1`):
+2. **Build, validate, upload (direct `PutObject`), and deploy the CloudFormation stack** (`ap-south-1`):
    ```bash
-   ./infra/scripts/deploy-backend.sh <globally-unique-artifact-bucket-name> weather-aware-truck-routing-prod
+   ALLOW_ROOT_DEPLOYMENT=1 ./infra/scripts/deploy-backend.sh <globally-unique-artifact-bucket-name> weather-aware-truck-routing-prod
    ```
+   - Instead of `aws cloudformation package` (whose internal S3 uploader uses concurrent `UploadPart` calls), `deploy-backend.sh` uploads `infra/.build/lambda-deployment.zip` with a single `aws s3api put-object` request (`--server-side-encryption AES256`, `--checksum-sha256`), using immutable keys `deployment-artifacts/lambda/<git-sha>/<artifact-sha256>.zip` and scoped retry/timeout settings (`retry_mode=standard`, `AWS_MAX_ATTEMPTS=8`, connect timeout `30s`, read timeout `120s`).
+   - Immediately verifies the object via `aws s3api head-object --checksum-mode ENABLED` (`ContentLength`, `AES256`, `ChecksumSHA256`), then runs `aws cloudformation deploy` passing `ArtifactBucketName` and `ArtifactObjectKey`.
+   - **Failure recovery:** If upload or CloudFormation deployment fails, no resources are automatically deleted; re-running with the same immutable key safely overwrites or reuses the verified artifact. If an initial stack creation lands in `ROLLBACK_COMPLETE`, inspect the CloudFormation error event and delete the rolled-back stack (`aws cloudformation delete-stack`) before retrying.
    For subsequent backend code-only updates (preserving secrets already set by `configure-lambda-env.sh`), pass `--code-only`:
    ```bash
-   ./infra/scripts/deploy-backend.sh <globally-unique-artifact-bucket-name> weather-aware-truck-routing-prod --code-only
+   ALLOW_ROOT_DEPLOYMENT=1 ./infra/scripts/deploy-backend.sh <globally-unique-artifact-bucket-name> weather-aware-truck-routing-prod --code-only
    ```
    *(If you run a full CloudFormation stack update later, rerun `configure-lambda-env.sh` afterward because CloudFormation resets out-of-band Lambda environment variables.)*
 3. **Configure production secrets, host allowlist, and CORS origin** (Step 8 below).
